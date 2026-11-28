@@ -108,7 +108,7 @@ export function estimateGraphMemorySizes(topN = 20): MemorySizeReport {
   let totalBytes = 0
 
   for (const [id, node] of g.nodes as Map<string, PolyNode>) {
-    let bytes = 0
+    let bytes: number
     try {
       bytes = JSON.stringify(node.data).length
     } catch {

@@ -302,7 +302,7 @@ export const DiscoverPage: React.FC = () => {
     () => {
       if (!graph) return {}
       const map: Record<string, { name: string; displayName?: string; nip05?: string }> = {}
-      for (const node of graph.whereType('profile')) {
+      for (const node of graph.nodesOfType('profile')) {
         const p = node.data as Record<string, unknown>
         const pubkey = (p.pubkey as string) || node.id.replace('pro:', '')
         map[pubkey] = { name: p.name as string, displayName: p.displayName as string | undefined, nip05: p.nip05 as string | undefined }

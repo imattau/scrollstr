@@ -272,8 +272,22 @@ class WhereClause<T> {
 
   anyOf(values: (string | number)[]): Collection<T> {
     const valueSet = new Set(values)
+    // `kind` is indexed, so union the per-kind buckets instead of scanning.
+    if (this.indexField === 'kind') {
+      const results: PolyNode[] = []
+      const seen = new Set<string>()
+      for (const value of values) {
+        for (const node of graph.byKind(Number(value), this.type)) {
+          if (!seen.has(node.id)) {
+            seen.add(node.id)
+            results.push(node)
+          }
+        }
+      }
+      return new Collection<T>(results, this.type)
+    }
     const results: PolyNode[] = []
-    for (const node of graph.whereType(this.type)) {
+    for (const node of graph.nodesOfType(this.type)) {
       const fieldVal = (node.data as Record<string, unknown>)[this.indexField]
       if (fieldVal !== undefined && valueSet.has(fieldVal as string | number)) {
         results.push(node)
@@ -284,7 +298,7 @@ class WhereClause<T> {
 
   above(value: number): Collection<T> {
     const results: PolyNode[] = []
-    for (const node of graph.whereType(this.type)) {
+    for (const node of graph.nodesOfType(this.type)) {
       const fieldVal = (node.data as Record<string, unknown>)[this.indexField]
       if (typeof fieldVal === 'number' && fieldVal > value) results.push(node)
     }
@@ -293,7 +307,7 @@ class WhereClause<T> {
 
   below(value: number): Collection<T> {
     const results: PolyNode[] = []
-    for (const node of graph.whereType(this.type)) {
+    for (const node of graph.nodesOfType(this.type)) {
       const fieldVal = (node.data as Record<string, unknown>)[this.indexField]
       if (typeof fieldVal === 'number' && fieldVal < value) results.push(node)
     }
@@ -301,9 +315,31 @@ class WhereClause<T> {
   }
 }
 
+/**
+ * Resolve an equality lookup through the graph's secondary indexes where one
+ * exists (pubkey, kind, e-tags, p-tags), falling back to a no-clone scan.
+ *
+ * The previous implementation used `graph.whereType()`, which
+ * `structuredClone`s every node of the type — on a warm cache that means tens
+ * of thousands of deep clones per query, several times a second while relay
+ * events stream in. These read paths are exactly what made the feed janky
+ * during loading.
+ */
 function queryIndex(type: NodeType, field: string, value: string): PolyNode[] {
+  if (field === 'pubkey') return graph.byPubkey(value, type)
+  if (field === 'kind') {
+    const kind = Number(value)
+    return Number.isFinite(kind) ? graph.byKind(kind, type) : []
+  }
+  if (field === 'eTags') {
+    return graph.byETag(value).filter((node) => node.type === type)
+  }
+  if (field === 'pTags') {
+    return graph.byMention(value, type)
+  }
+
   const results: PolyNode[] = []
-  for (const node of graph.whereType(type)) {
+  for (const node of graph.nodesOfType(type)) {
     const fieldVal = (node.data as Record<string, unknown>)[field]
     if (Array.isArray(fieldVal) && fieldVal.includes(value)) {
       results.push(node)
@@ -364,9 +400,7 @@ class Table<T> {
   }
 
   count(): Promise<number> {
-    let count = 0
-    for (const node of graph.whereType(this.type)) { count++ }
-    return Promise.resolve(count)
+    return Promise.resolve(graph.countOfType(this.type))
   }
 
   where(index: Record<string, unknown>): Collection<T>
@@ -380,7 +414,7 @@ class Table<T> {
       const kindEntry = entries.find(([k]) => k === 'kind')
       const base = typeof kindEntry?.[1] === 'number'
         ? graph.byKind(kindEntry[1], this.type)
-        : graph.whereType(this.type)
+        : graph.nodesOfType(this.type)
       const nodes = base.filter(n => {
         return entries.every(([k, v]) => (n.data as Record<string, unknown>)[k] === v)
       })
@@ -390,7 +424,7 @@ class Table<T> {
   }
 
   orderBy(field: string): Collection<T> {
-    const nodes = graph.whereType(this.type)
+    const nodes = [...graph.nodesOfType(this.type)]
       .sort((a, b) => {
         const av = (a.data as Record<string, unknown>)[field] as number ?? 0
         const bv = (b.data as Record<string, unknown>)[field] as number ?? 0
@@ -400,14 +434,14 @@ class Table<T> {
   }
 
   filter(fn: (item: T) => boolean): Collection<T> {
-    const nodes = graph.whereType(this.type)
+    const nodes = graph.nodesOfType(this.type)
       .filter(n => fn(n.data as unknown as T))
     return new Collection<T>(nodes, this.type)
   }
 
   toArray(): Promise<T[]> {
     const results: T[] = []
-    for (const node of graph.whereType(this.type)) {
+    for (const node of graph.nodesOfType(this.type)) {
       results.push(node.data as unknown as T)
     }
     return Promise.resolve(results)
@@ -431,8 +465,52 @@ export const db = new CacheDB()
 
 export const MAX_VIDEOS = 25000
 const MAX_EVENT_NODES = 75000
-const PRUNE_INTERVAL = 30
-let _saveCounter = 0
+// Pruning used to run every 30 save batches regardless of load — a full
+// flush + persisted-store scan/sort in the middle of relay ingestion, which
+// is a major main-thread stall. It is now idle-gated (reset on every batch)
+// and only runs at all when the persisted store actually exceeds its caps.
+const PRUNE_IDLE_MS = 8000
+let pruneIdleTimer: ReturnType<typeof setTimeout> | null = null
+let pruneRunning = false
+
+async function persistedCount(type: NodeType): Promise<number | null> {
+  if (!graph.persistence.countNodes) return null
+  try {
+    return await graph.persistence.countNodes({ nodeTypes: [type] })
+  } catch {
+    return null
+  }
+}
+
+async function cacheExceedsLimits(): Promise<boolean> {
+  const [videos, events] = await Promise.all([
+    persistedCount('video_shape'),
+    persistedCount('event'),
+  ])
+  // If the adapter can't count cheaply, fall back to letting prune decide.
+  if (videos === null || events === null) return true
+  return videos > MAX_VIDEOS || events > MAX_EVENT_NODES
+}
+
+function scheduleIdlePrune(): void {
+  if (pruneIdleTimer) clearTimeout(pruneIdleTimer)
+  pruneIdleTimer = setTimeout(() => {
+    pruneIdleTimer = null
+    void runScheduledPrune()
+  }, PRUNE_IDLE_MS)
+}
+
+async function runScheduledPrune(): Promise<void> {
+  if (pruneRunning) return
+  pruneRunning = true
+  try {
+    if (await cacheExceedsLimits()) await pruneCache()
+  } catch (err) {
+    console.warn('[Cache] Scheduled prune failed:', err)
+  } finally {
+    pruneRunning = false
+  }
+}
 
 export async function pruneCache(): Promise<void> {
   const removedIds = await runPruneCache()
@@ -442,7 +520,7 @@ export async function pruneCache(): Promise<void> {
   graph.startBatch()
   try {
     for (const id of removedIds) {
-      if (graph.getNode(id)) graph.removeNode(id)
+      if (graph.hasLoadedNode(id)) graph.removeNode(id)
     }
   } finally {
     graph.endBatch()
@@ -456,7 +534,7 @@ export async function pruneBlockedContent(pubkeys: string[]): Promise<void> {
   const toRemove: string[] = []
   const urlsToRemove: string[] = []
 
-  for (const node of graph.whereType('video_shape')) {
+  for (const node of graph.nodesOfType('video_shape')) {
     const pubkey = (node.data as Record<string, unknown>).pubkey as string | undefined
     if (pubkey && pkSet.has(pubkey)) {
       toRemove.push(node.id)
@@ -464,7 +542,7 @@ export async function pruneBlockedContent(pubkeys: string[]): Promise<void> {
       if (videoUrl) urlsToRemove.push(videoUrl)
     }
   }
-  for (const node of graph.whereType('event')) {
+  for (const node of graph.nodesOfType('event')) {
     const pubkey = (node.data as Record<string, unknown>).pubkey as string | undefined
     if (pubkey && pkSet.has(pubkey)) {
       toRemove.push(node.id)
@@ -520,20 +598,6 @@ function ensureMediaNode(url: string): void {
   })
 }
 
-/** Ensure a HASHTAG node exists in the graph for the given tag. */
-function ensureHashtagNode(tag: string): void {
-  const id = `has:${tag.toLowerCase()}`
-  const existing = graph.getNode(id)
-  if (existing) return
-  graph.addNode({
-    id,
-    type: 'hashtag',
-    data: { tag, normalized: tag.toLowerCase() },
-    insertedAt: Date.now(),
-    updatedAt: Date.now(),
-  })
-}
-
 /** Ensure a RELAY node exists in the graph for the given relay URL. */
 function ensureRelayNode(url: string): void {
   const id = `rly:${normalizeRelayUrl(url)}`
@@ -568,30 +632,44 @@ function recordRelayObservation(eventId: string, relayUrl: string): void {
 /**
  * Materialize graph edges from Nostr tags on an event.
  * Called after the event has been stored as a cachedEvent node.
+ *
+ * Only the edges something actually reads are materialized:
+ *  - `REFERENCES` for reply/thread-capable kinds, used by the comments sheet
+ *    (`byETag`) and thread traversal.
+ *  - `MENTIONS` for kind-3 contact lists only, used by follower/following
+ *    lookups.
+ *
+ * Hashtag (`TAGGED_WITH`) edges and nodes were never queried anywhere and
+ * accounted for the majority of edge writes for video events (every `t` tag
+ * on every event), so they are no longer created — this materially reduces
+ * snapshot/compaction work while relays stream.
  */
+const REFERENCE_EDGE_KINDS = new Set([1, 21, 22, 1111, 34236])
+
 function materializeEventEdges(event: any, eventId: string): void {
   if (!event.tags) return
 
   const prefixedId = `evt:${eventId}`
+  const wantsReferences = REFERENCE_EDGE_KINDS.has(event.kind)
+  const wantsMentions = event.kind === 3
+  if (!wantsReferences && !wantsMentions) return
 
   for (const tag of event.tags) {
     if (tag[0] === 'e' && tag[1]) {
+      if (!wantsReferences) continue
       // e-tags: REFERENCES edges with optional marker from NIP-10.
       const data: Record<string, unknown> = {}
       if (tag[3]) data.marker = tag[3]
       graph.addEdge(prefixedId, 'REFERENCES', `evt:${tag[1]}`, data)
-    } else if (tag[0] === 'p' && tag[1]) {
-      // p-tags: MENTIONS edges (pubkey → person referenced).
+    } else if (tag[0] === 'a' && tag[1]) {
+      if (!wantsReferences) continue
+      // a-tags: REFERENCES with address marker.
+      graph.addEdge(prefixedId, 'REFERENCES', tag[1], { marker: 'address' })
+    } else if (tag[0] === 'p' && tag[1] && wantsMentions) {
+      // p-tags on contact lists: MENTIONS edges (pubkey → person referenced).
       if (tag[1] !== event.pubkey) {
         graph.addEdge(prefixedId, 'MENTIONS', tag[1])
       }
-    } else if (tag[0] === 't' && tag[1]) {
-      // t-tags: TAGGED_WITH edges.
-      ensureHashtagNode(tag[1])
-      graph.addEdge(prefixedId, 'TAGGED_WITH', `has:${tag[1].toLowerCase()}`)
-    } else if (tag[0] === 'a' && tag[1]) {
-      // a-tags: REFERENCES with address marker.
-      graph.addEdge(prefixedId, 'REFERENCES', tag[1], { marker: 'address' })
     }
   }
 }
@@ -801,7 +879,7 @@ export async function updateMediaStatus(url: string, status: MediaStatusRecord['
   })
 
   if (status === 'failed') {
-    for (const node of graph.whereType('video_shape')) {
+    for (const node of graph.nodesOfType('video_shape')) {
       const data = node.data as Record<string, unknown>
       if (data.videoUrl === url) {
         graph.updateNode(node.id, {
@@ -903,6 +981,24 @@ export async function getSeenVideoIds(ids: string[]): Promise<Set<string>> {
   return seen
 }
 
+/**
+ * Cached replies (kind 1111 comments) referencing `videoId`, resolved through
+ * the graph's REFERENCES edge index instead of scanning every cached event.
+ * Returns the live cached-event records; callers must treat them as read-only.
+ */
+export function getCachedReplies(videoId: string, kinds: number[] = [1111]): CachedEvent[] {
+  if (!videoId) return []
+  const kindSet = new Set(kinds)
+  const replies: CachedEvent[] = []
+  for (const node of graph.byETag(videoId)) {
+    if (node.type !== 'event') continue
+    const data = node.data as unknown as CachedEvent
+    if (!kindSet.has(data.kind)) continue
+    replies.push(data)
+  }
+  return replies
+}
+
 export async function buildOrUpdateAuthorProfile(event: any): Promise<CreatorProfileRecord | null> {
   if (event.kind !== 0) return null
   try {
@@ -941,8 +1037,18 @@ function yieldToUI(): Promise<void> {
   return new Promise((r) => setTimeout(r, 0))
 }
 
-export async function bulkSaveEventsToCache(events: any[], relay?: string): Promise<void> {
+export async function bulkSaveEventsToCache(
+  events: any[],
+  relay?: string,
+  options?: { trusted?: boolean },
+): Promise<void> {
   if (events.length === 0) return
+  // Events arriving through the relay pool have already been signature
+  // verified in `backfill.worker.ts` (subscriptions, backfills, searches).
+  // Re-verifying them here meant paying secp256k1 verification twice for
+  // every relay event on the UI thread. `trusted` skips only that second
+  // pass; every other validation below still applies.
+  const trusted = options?.trusted === true
 
   graph.startBatch()
   try {
@@ -958,7 +1064,7 @@ export async function bulkSaveEventsToCache(events: any[], relay?: string): Prom
       }
     if (!event || !event.id || typeof event.kind !== 'number') continue
     if (!event.sig) continue
-    if (event.sig !== 'local-preview-sig' && !event.sig.startsWith('mock-')) {
+    if (!trusted && event.sig !== 'local-preview-sig' && !event.sig.startsWith('mock-')) {
       try {
         if (!verifyEvent(event as any)) continue
       } catch {
@@ -1087,9 +1193,7 @@ export async function bulkSaveEventsToCache(events: any[], relay?: string): Prom
     }
   }
 
-  if (++_saveCounter % PRUNE_INTERVAL === 0) {
-    void pruneCache()
-  }
+  scheduleIdlePrune()
   } finally {
     graph.endBatch()
   }
@@ -1196,9 +1300,7 @@ export async function saveEventToCache(event: any, trusted = false, relay?: stri
       await buildOrUpdateVideoShape(event)
     }
 
-    if (++_saveCounter % PRUNE_INTERVAL === 0) {
-      void pruneCache()
-    }
+    scheduleIdlePrune()
 
     if (isReactionOrComment) {
       for (const eId of eTags) {
@@ -1269,9 +1371,11 @@ export async function mergeCountersIntoShape(shape: VideoShape): Promise<VideoSh
 
 export async function mergeCountersIntoShapes(shapes: VideoShape[]): Promise<VideoShape[]> {
   if (shapes.length === 0) return shapes
-  // Batch: query all counters in a single whereType scan instead of N individual lookups.
+  // Batch: build the counter map from a single no-clone type scan instead of
+  // the previous `whereType('counter')`, which deep-cloned every counter node
+  // on each feed query.
   const shapeIdSet = new Set(shapes.map(s => s.id))
-  const counterNodes = graph.whereType('counter')
+  const counterNodes = graph.nodesOfType('counter')
   const counterMap = new Map<string, VideoCountersRecord>()
   for (const node of counterNodes) {
     const c = node.data as unknown as VideoCountersRecord

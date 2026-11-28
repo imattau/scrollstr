@@ -241,7 +241,7 @@ export function useFeedVideos(input: UseFeedVideosInput): UseFeedVideosOutput {
   const _allShapes = useGraphQuery(async () => {
     if (!isExploreActive) return []
     try {
-      const nodes = graph.whereType('video_shape')
+      const nodes = graph.nodesOfType('video_shape')
         .filter(n => {
           if (!filterTag) return true
           const tags = (n.data.hashtags as string[]) ?? []

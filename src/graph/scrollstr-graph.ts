@@ -238,7 +238,35 @@ export class ScrollstrGraph extends PolyGraph {
     return results
   }
 
-  byETag(targetId: string): PolyNode[] {
+  /**
+   * All loaded nodes of `type`, as live references — unlike
+   * `whereType()`, this does not `structuredClone` every node, so it is safe
+   * to call from hot render/query paths. Callers must treat the returned
+   * nodes (and their `data`) as read-only.
+   */
+  nodesOfType(type: NodeType): PolyNode[] {
+    const ids = this._byType.get(type)
+    if (!ids) return []
+    const results: PolyNode[] = []
+    for (const id of ids) {
+      const node = this.nodes.get(id)
+      if (node) results.push(node as unknown as PolyNode)
+    }
+    return results
+  }
+
+  /** Number of loaded nodes of `type` — O(1), no cloning. */
+  countOfType(type: NodeType): number {
+    return this._byType.get(type)?.size ?? 0
+  }
+
+  /**
+   * Loaded event nodes that reference `rawEventId` via an `e` tag (the
+   * `REFERENCES` edge materialized for reply/thread events). Accepts either a
+   * raw event id or an already-`evt:`-prefixed node id. Non-cloning.
+   */
+  byETag(rawEventId: string): PolyNode[] {
+    const targetId = rawEventId.startsWith('evt:') ? rawEventId : `evt:${rawEventId}`
     const sources = this.nodeToEdgeMap.get(targetId)
     if (!sources) return []
     const results: PolyNode[] = []
@@ -248,6 +276,19 @@ export class ScrollstrGraph extends PolyGraph {
         const node = this.nodes.get(src)
         if (node) results.push(node as unknown as PolyNode)
       }
+    }
+    return results
+  }
+
+  /**
+   * Loaded event nodes that mention `pubkey` via a `p` tag (the `MENTIONS`
+   * edge materialized for contact-list events). Non-cloning.
+   */
+  byMention(pubkey: string, type?: NodeType): PolyNode[] {
+    const results: PolyNode[] = []
+    for (const src of this.getEdgeSources(pubkey, 'MENTIONS')) {
+      const node = this.nodes.get(src)
+      if (node && (!type || node.type === type)) results.push(node as unknown as PolyNode)
     }
     return results
   }

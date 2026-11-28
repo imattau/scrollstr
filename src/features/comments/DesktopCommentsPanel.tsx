@@ -3,7 +3,7 @@ import { useNostr } from '../../app/providers'
 import { publishComment } from '../../nostr/events'
 import { useToast } from '../../components/feedback/Toast'
 import { useUserRelayUrls } from '../../nostr/relays'
-import { db, saveEventToCache } from '../../nostr/cache'
+import { saveEventToCache, getCachedReplies } from '../../nostr/cache'
 import { useLiveQuery } from '../../graph'
 import { useProfile } from '../../nostr/profile'
 
@@ -42,11 +42,10 @@ export const DesktopCommentsPanel: React.FC<{ video: any }> = ({ video }) => {
   const [loading, setLoading] = useState(false)
   const relayUrls = useUserRelayUrls(session?.pubkey)
 
-  // Query cached events for kind:1111 referencing this video id
+  // Cached kind:1111 replies for this video, resolved via the graph's
+  // REFERENCES edge index rather than scanning every cached event.
   const rawComments = useLiveQuery(
-    () => video?.id
-      ? db.cachedEvents.where('eTags').equals(video.id).filter(e => e.kind === 1111).toArray()
-      : Promise.resolve([] as any[]),
+    () => (video?.id ? getCachedReplies(video.id, [1111]) : []),
     [video?.id]
   ) ?? EMPTY_COMMENTS
 

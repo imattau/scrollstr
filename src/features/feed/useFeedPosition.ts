@@ -187,17 +187,23 @@ export function useFeedPosition(input: UseFeedPositionInput): UseFeedPositionOut
   }, [])
 
   // Look up which of the currently-loaded videos are already seen, for the
-  // fallback resume position below. Re-fetched whenever the loaded window
-  // or feed identity changes.
+  // fallback resume position below. Keyed on the loaded *ids* rather than the
+  // `videos` array identity: during relay ingestion the feed array is
+  // re-derived several times a second even when its contents are unchanged,
+  // and re-running N cache lookups on every identity change was pure churn.
   const [seenIds, setSeenIds] = useState<Set<string> | null>(null)
+  const videoIdsKey = useMemo(
+    () => (videos.length > 0 ? videos.map(v => v.id).join(',') : ''),
+    [videos]
+  )
   useEffect(() => {
-    if (videos.length === 0) return
+    if (!videoIdsKey) return
     let cancelled = false
-    getSeenVideoIds(videos.map(v => v.id)).then((ids) => {
+    getSeenVideoIds(videoIdsKey.split(',')).then((ids) => {
       if (!cancelled) setSeenIds(ids)
     })
     return () => { cancelled = true }
-  }, [videos, feedType, filterTag])
+  }, [videoIdsKey])
 
   // Compute initial scroll target and scroll on mount
   const initialTargetIndex = useMemo(() => {

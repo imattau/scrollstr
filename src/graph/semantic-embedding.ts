@@ -170,7 +170,7 @@ export async function indexVideoEmbedding(video: VideoShape): Promise<void> {
 }
 
 export async function reindexVideoEmbeddings(): Promise<void> {
-  const nodes = graph.whereType('video_shape')
+  const nodes = graph.nodesOfType('video_shape')
   for (const node of nodes) {
     const video = node.data as unknown as VideoShape
     if (video.videoUrl && !video.hidden) await indexVideoEmbedding(video)

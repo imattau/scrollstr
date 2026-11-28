@@ -42,6 +42,20 @@ export function initPerformanceObserver(): void {
     inpObserver.observe({ type: 'first-input', buffered: true })
     observers.push(inpObserver)
   } catch {}
+
+  // Long tasks (>50ms) are the direct signal for "the UI is blocked". Log
+  // them in dev so relay-ingestion stalls are attributable when profiling.
+  try {
+    const longTaskObserver = new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) {
+        if (isDev) {
+          console.warn(`[Perf] Long task: ${entry.duration.toFixed(0)}ms`)
+        }
+      }
+    })
+    longTaskObserver.observe({ type: 'longtask', buffered: true })
+    observers.push(longTaskObserver)
+  } catch {}
 }
 
 /** Disconnect all performance observers. Safe to call when none are active. */

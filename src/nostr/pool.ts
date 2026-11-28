@@ -51,8 +51,25 @@ const subscriptionBatchEventIds = new Set<string>()
 export function setIndexWritesDeferred(deferred: boolean): void {
   if (indexWritesDeferred === deferred) return
   indexWritesDeferred = deferred
+  // Background history backfill is pure extra work while the user is actively
+  // scrolling — pause new pages so ingestion doesn't compete with the UI.
+  pauseBackfill(deferred)
   if (!deferred) {
     void flushPendingIndexWrites()
+  }
+}
+
+let backfillPaused = false
+function pauseBackfill(paused: boolean): void {
+  if (backfillPaused === paused) return
+  backfillPaused = paused
+  // Only notify an existing worker: calling getBackfillWorker() here could
+  // resurrect one after cleanupPool() (e.g. a late deferred=false on unmount).
+  if (!worker) return
+  try {
+    worker.postMessage({ type: 'setBackfillPaused', paused })
+  } catch {
+    // Worker may be tearing down; nothing else to do.
   }
 }
 
@@ -78,12 +95,12 @@ async function flushPendingIndexWrites(): Promise<void> {
       }
     }
     if (noRelay.length > 0) {
-      await bulkSaveEventsToCache(noRelay).catch((err) =>
+      await bulkSaveEventsToCache(noRelay, undefined, { trusted: true }).catch((err) =>
         console.warn(`[pool] Failed to cache deferred subscription batch (${noRelay.length} events):`, err)
       )
     }
     for (const [relay, events] of byRelay) {
-      await bulkSaveEventsToCache(events, relay).catch((err) =>
+      await bulkSaveEventsToCache(events, relay, { trusted: true }).catch((err) =>
         console.warn(`[pool] Failed to cache deferred subscription batch for ${relay} (${events.length} events):`, err)
       )
     }
@@ -113,6 +130,15 @@ function handleWorkerMessage(e: MessageEvent): void {
       const event = (msg as any).event
       const relay = (msg as any).relay as string | undefined
       pushSubscriptionEvent(event, relay)
+      break
+    }
+    case 'subscriptionEvents': {
+      // Batched form of `subscriptionEvent` — one postMessage per burst
+      // instead of one per relay event.
+      const items = (msg as any).events as Array<{ event: any; relay?: string }>
+      if (Array.isArray(items)) {
+        for (const item of items) pushSubscriptionEvent(item.event, item.relay)
+      }
       break
     }
     case 'backfillComplete':
@@ -155,6 +181,7 @@ export function getBackfillWorker(): Worker {
   if (!w) {
     w = createBackfillWorker()
     w.postMessage({ type: 'setActiveRelays', relayUrls: activeRelays })
+    w.postMessage({ type: 'setBackfillPaused', paused: backfillPaused })
     worker = w
   }
   return w
@@ -213,7 +240,7 @@ function pushBackfillEvents(events: any[]): void {
 async function processBackfillEvents(events: any[]) {
   for (let i = 0; i < events.length; i += BACKFILL_FLUSH_SIZE) {
     const batch = events.slice(i, i + BACKFILL_FLUSH_SIZE)
-    await bulkSaveEventsToCache(batch).catch((err) =>
+    await bulkSaveEventsToCache(batch, undefined, { trusted: true }).catch((err) =>
       console.warn(`[pool] Failed to cache backfill batch:`, err)
     )
     if (i + BACKFILL_FLUSH_SIZE < events.length) {
@@ -254,12 +281,12 @@ function flushSubscriptionBatch(): void {
     }
   }
   if (noRelay.length > 0) {
-    void bulkSaveEventsToCache(noRelay).catch((err) =>
+    void bulkSaveEventsToCache(noRelay, undefined, { trusted: true }).catch((err) =>
       console.warn(`[pool] Failed to cache subscription batch (${noRelay.length} events):`, err)
     )
   }
   for (const [relay, events] of byRelay) {
-    void bulkSaveEventsToCache(events, relay).catch((err) =>
+    void bulkSaveEventsToCache(events, relay, { trusted: true }).catch((err) =>
       console.warn(`[pool] Failed to cache subscription batch for ${relay} (${events.length} events):`, err)
     )
   }
@@ -595,8 +622,22 @@ export async function runPruneCache(): Promise<string[]> {
   return runPersistedPrune(true)
 }
 
-/** Run persisted maintenance before graph.warm() hydrates obsolete nodes. */
+/** Run persisted maintenance before graph.warm() hydrates obsolete nodes.
+ *  Cheap count check first: a full scan/sort of the persisted store on every
+ *  launch is a large main-thread stall that used to run concurrently with the
+ *  initial relay load. Only pay for it when the store actually exceeds caps. */
 export async function preparePersistedCache(): Promise<string[]> {
+  if (graph.persistence.countNodes) {
+    try {
+      const [videos, events] = await Promise.all([
+        graph.persistence.countNodes({ nodeTypes: ['video_shape'] }),
+        graph.persistence.countNodes({ nodeTypes: ['event'] }),
+      ])
+      if (videos <= PRUNE_MAX_VIDEOS && events <= PRUNE_MAX_EVENT_NODES) return []
+    } catch {
+      // Fall through to the conservative full prune.
+    }
+  }
   return runPersistedPrune(false)
 }
 

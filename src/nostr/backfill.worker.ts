@@ -42,6 +42,13 @@ const PROFILE_BATCH_DELAY_MS = 300
 
 const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
+// Paused while the user is actively scrolling: background history backfill
+// then stops fetching new pages, so it doesn't compete with the UI/relay load.
+let backfillPaused = false
+async function waitWhilePaused(): Promise<void> {
+  while (backfillPaused) await delay(200)
+}
+
 const RECONNECT_RETRY_DELAYS_MS = [500, 1000, 2000, 4000]
 
 function anyRelayReachable(relayUrls: string[]): Promise<boolean> {
@@ -169,6 +176,7 @@ async function handleStartProfileBackfill(relayUrls: string[], pubkeys: string[]
 
   try {
     for (let i = 0; i < pubkeys.length; i += PROFILE_BATCH_SIZE) {
+      await waitWhilePaused()
       const batch = pubkeys.slice(i, i + PROFILE_BATCH_SIZE)
       const { events, unreachable } = await fetchProfileBatch(effective, batch)
       if (unreachable) {
@@ -198,6 +206,7 @@ export async function handleStartBackfill(relayUrls: string[]) {
 
   try {
     for (let batch = 0; batch < MAX_BATCHES; batch++) {
+      await waitWhilePaused()
       const { videoCount: currentCount, oldestTs } = await requestCacheStats()
       const remaining = MAX_VIDEOS - currentCount
       if (remaining <= 0) {
@@ -258,6 +267,7 @@ async function handleStartFollowedVideoBackfill(relayUrls: string[], pubkeys: st
 
   try {
     for (let i = 0; i < pubkeys.length; i += FOLLOWED_PUBKEY_BATCH_SIZE) {
+      await waitWhilePaused()
       const { videoCount: currentCount } = await requestCacheStats()
       if (currentCount >= MAX_VIDEOS) {
         console.log(`[Worker] Cache is full (${currentCount}/${MAX_VIDEOS}). Stopping followed-video backfill.`)
@@ -298,6 +308,7 @@ async function handleStartFollowBackfill(relayUrls: string[], pubkeys: string[])
   console.log(`[Worker] Starting follow backfill for ${pubkeys.length} pubkeys over relays: ${effective.join(', ')}`)
 
   try {
+    await waitWhilePaused()
     const { events: raw, unreachable } = await queryRelaysWithRetry(
       effective,
       { kinds: [3], authors: pubkeys, limit: 50 },
@@ -326,6 +337,7 @@ async function handleStartUserVideoBackfill(relayUrls: string[], pubkeys: string
   console.log(`[Worker] Starting user-video backfill for ${pubkeys.length} pubkeys over relays: ${effective.join(', ')}`)
 
   try {
+    await waitWhilePaused()
     const { events: raw, unreachable } = await queryRelaysWithRetry(
       effective,
       { kinds: [1, 21, 22, 34236], authors: pubkeys, limit: 100 },
@@ -365,10 +377,40 @@ function sanitizeFilters(filters: any[]): any[] {
   })
 }
 
+const SUBSCRIPTION_BATCH_MAX = 25
+const SUBSCRIPTION_BATCH_DELAY_MS = 50
+const subFlushers = new Map<string, () => void>()
+
 function handleSubscribe(id: string, relays: string[], rawFilters: any[]) {
   const filters = sanitizeFilters(rawFilters)
   if (filters.length === 0) return
   const entries: Array<{ close: (reason?: string) => void; relay: string }> = []
+
+  // Coalesce bursts into a single postMessage rather than one per event —
+  // live subscriptions can deliver hundreds of events per second, and each
+  // cross-thread message is deserialized on the UI thread.
+  let buffer: Array<{ event: any; relay: string }> = []
+  let flushTimer: ReturnType<typeof setTimeout> | null = null
+  const flush = () => {
+    if (flushTimer) {
+      clearTimeout(flushTimer)
+      flushTimer = null
+    }
+    if (buffer.length === 0) return
+    const events = buffer
+    buffer = []
+    self.postMessage({ type: 'subscriptionEvents', events })
+  }
+  const push = (event: any, relay: string) => {
+    buffer.push({ event, relay })
+    if (buffer.length >= SUBSCRIPTION_BATCH_MAX) {
+      flush()
+    } else if (!flushTimer) {
+      flushTimer = setTimeout(flush, SUBSCRIPTION_BATCH_DELAY_MS)
+    }
+  }
+  subFlushers.set(id, flush)
+
   for (const relay of relays) {
     for (const filter of filters) {
       const sub = pool.subscribe([relay], filter as Filter, {
@@ -380,7 +422,7 @@ function handleSubscribe(id: string, relays: string[], rawFilters: any[]) {
               return
             }
           }
-          self.postMessage({ type: 'subscriptionEvent', event, relay })
+          push(event, relay)
         },
       })
       entries.push({ close: (reason?: string) => sub.close(reason), relay })
@@ -390,6 +432,8 @@ function handleSubscribe(id: string, relays: string[], rawFilters: any[]) {
 }
 
 function handleUnsubscribe(id: string) {
+  subFlushers.get(id)?.()
+  subFlushers.delete(id)
   const entries = subs.get(id)
   if (entries) {
     for (const e of entries) e.close()
@@ -442,6 +486,9 @@ self.onmessage = (e: MessageEvent) => {
     case 'setActiveRelays':
       activeRelays = msg.relayUrls
       break
+    case 'setBackfillPaused':
+      backfillPaused = msg.paused === true
+      break
     case 'search':
       void handleSearch(msg.id, msg.relays, msg.query, msg.kinds, msg.limit, msg.until)
       break
@@ -457,6 +504,8 @@ self.onmessage = (e: MessageEvent) => {
       break
     }
     case 'cleanup':
+      for (const flush of subFlushers.values()) flush()
+      subFlushers.clear()
       for (const [, entries] of subs) {
         for (const e of entries) e.close()
       }

@@ -239,7 +239,14 @@ export const VideoFeed = React.memo<VideoFeedProps>(({ onActionTrigger, onVideoC
     }
     lastSubscribedVideoIdsRef.current = videoIdsToFetch
 
-    const unsub = subscribeToRelays(relayUrls, { kinds: [7, 16, 9735, 1111], '#e': videoIdsToFetch })
+    const unsub = subscribeToRelays(relayUrls, {
+      kinds: [7, 16, 9735, 1111],
+      '#e': videoIdsToFetch,
+      // Bound historical reactions on popular videos — an unlimited `#e`
+      // subscription can return thousands of events that all get verified,
+      // stored and indexed on the UI thread.
+      limit: 200,
+    })
 
     return unsub
   // eslint-disable-next-line react-hooks/exhaustive-deps

@@ -5,7 +5,7 @@ import { publishComment } from '../../nostr/events'
 import { useToast } from '../../components/feedback/Toast'
 import { subscribeToRelays } from '../../nostr/pool'
 import { useUserRelayUrls } from '../../nostr/relays'
-import { db, saveEventToCache } from '../../nostr/cache'
+import { saveEventToCache, getCachedReplies } from '../../nostr/cache'
 import { useLiveQuery } from '../../graph'
 import { useProfile } from '../../nostr/profile'
 
@@ -50,15 +50,15 @@ export const CommentsSheet: React.FC<CommentsSheetProps> = ({ isOpen, videoId, c
   const relayUrls = useUserRelayUrls(session?.pubkey)
 
   const rawComments = useLiveQuery(
-    () => db.cachedEvents.where('eTags').equals(videoId).filter(e => e.kind === 1111).toArray(),
-    [videoId]
+    () => (isOpen && videoId ? getCachedReplies(videoId, [1111]) : []),
+    [videoId, isOpen]
   ) ?? EMPTY_COMMENTS
 
   useEffect(() => {
     if (!isOpen || !videoId) return
 
     setLoading(true)
-    const sub = subscribeToRelays(relayUrls, { kinds: [1111], '#e': [videoId] })
+    const sub = subscribeToRelays(relayUrls, { kinds: [1111], '#e': [videoId], limit: 200 })
 
     const timer = setTimeout(() => setLoading(false), 2000)
 

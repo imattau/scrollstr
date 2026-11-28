@@ -14,6 +14,7 @@ import {
   pruneBlockedContent,
   markVideosSeen,
   getSeenVideoIds,
+  getCachedReplies,
   isKindOneRejected,
   resetKindOneRejectionMemo,
 } from './cache'
@@ -494,6 +495,24 @@ describe('Query patterns matching real consumer usage', () => {
       .toArray()
     const filtered = comments.filter((e: CachedEvent) => e.kind === 1111)
     expect(filtered).toHaveLength(3)
+
+    // Edge-indexed helper used by the comments UI.
+    const replies = getCachedReplies('vid-comments', [1111])
+    expect(replies.map((r) => r.id).sort()).toEqual(['c-0', 'c-1', 'c-2'])
+  })
+
+  it('followers query — pTags resolve through MENTIONS edges on contact lists', async () => {
+    await saveEventToCache(nip21Event('cl-bob', BOB, 3, [
+      ['p', ALICE],
+      ['p', BOB],
+    ]))
+
+    const followers = await db.cachedEvents
+      .where('pTags')
+      .equals(ALICE)
+      .filter((e) => e.kind === 3)
+      .toArray()
+    expect(followers.map((e) => e.id)).toEqual(['cl-bob'])
   })
 
   it('mute list query — by kind 10000 + pubkey', async () => {

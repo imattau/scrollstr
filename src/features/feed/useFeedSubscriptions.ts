@@ -162,7 +162,7 @@ export function useFeedSubscriptions(input: UseFeedSubscriptionsInput): void {
       ? followingPubkeys.some((pubkey) => graph.byPubkey(pubkey, 'video_shape').length > 0)
       : feedType === 'user'
         ? !!filterUserPubkey && graph.byPubkey(filterUserPubkey, 'video_shape').length > 0
-        : graph.whereType('video_shape').length > 0
+        : graph.countOfType('video_shape') > 0
     const windowSeconds = cacheIsWarm ? LIVE_VIDEO_WINDOW_SECONDS : COLD_VIDEO_WINDOW_SECONDS
     console.log(`[VideoFeed] Fetching videos (${cacheIsWarm ? 'live tail' : 'cold-start window'})...`)
     const filters = feedType === 'following'
@@ -178,6 +178,10 @@ export function useFeedSubscriptions(input: UseFeedSubscriptionsInput): void {
         : [{
             kinds: VIDEO_KINDS,
             since: Math.floor(Date.now() / 1000) - windowSeconds,
+            // Bounded so a cold cache doesn't ask every relay for its whole
+            // 30-day window at once — the worker backfill fills history in
+            // controlled pages instead.
+            limit: PAGE_SIZE,
           }]
     const unsub = subscribeToRelays(relayUrls, filters, 'high')
     return () => { unsub() }
